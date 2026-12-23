@@ -27,6 +27,8 @@ public struct SyncOutcome: Equatable, Sendable {
     /// window is. The sweep is still walking everything older, and a surface
     /// that read this as "done" would claim the gap does not exist.
     public let primingRemains: Bool
+    /// A committed history pass moved forward and can make another pass worthwhile.
+    public let shouldContinueHistory: Bool
 
     public init(
         deliveredRecords: Int,
@@ -35,7 +37,8 @@ public struct SyncOutcome: Equatable, Sendable {
         wasInterrupted: Bool,
         waitingForUnlock: Bool,
         primedRecords: Int = 0,
-        primingRemains: Bool = false
+        primingRemains: Bool = false,
+        shouldContinueHistory: Bool = false
     ) {
         self.deliveredRecords = deliveredRecords
         self.destinationCount = destinationCount
@@ -44,6 +47,7 @@ public struct SyncOutcome: Equatable, Sendable {
         self.waitingForUnlock = waitingForUnlock
         self.primedRecords = primedRecords
         self.primingRemains = primingRemains
+        self.shouldContinueHistory = shouldContinueHistory
     }
 
     public static let idle = SyncOutcome(
@@ -166,6 +170,32 @@ public actor HealthSyncEngine {
         ignoringCadence: Bool = false,
         now: Date = .now
     ) async throws -> SyncOutcome {
+        try await sync(
+            limitTo: dirtyTypes, ignoringCadence: ignoringCadence, historyOnly: false, now: now
+        )
+    }
+
+    /// Runs one foreground history batch, respecting a destination's retry state.
+    public func syncHistoryBatch(now: Date = .now) async throws -> SyncOutcome {
+        try await sync(limitTo: [], ignoringCadence: true, historyOnly: true, now: now)
+    }
+
+    public static func syncableTypes(
+        for destination: Destination,
+        among types: [HealthTypeKey]
+    ) -> [HealthTypeKey] {
+        types.filter { type in
+            destination.includes(type)
+                && (destination.format != .metrics || DeliveryPayloadBuilder.supportsMetrics(type: type))
+        }
+    }
+
+    private func sync(
+        limitTo dirtyTypes: Set<HealthTypeKey>,
+        ignoringCadence: Bool,
+        historyOnly: Bool,
+        now: Date
+    ) async throws -> SyncOutcome {
         let destinations = try await delivery.dueDestinationSnapshots(
             now: now,
             ignoringCadence: ignoringCadence
@@ -189,8 +219,10 @@ public actor HealthSyncEngine {
         var typesDrained = 0
         var interrupted = false
         var waitingForUnlock = false
+        var shouldContinueHistory = false
 
         for snapshot in destinations {
+            if historyOnly && Task.isCancelled { break }
             let destination = snapshot.destination
             // Anything unexpected while handling one destination — an encoding
             // failure, a SQLite error — must not skip the destinations after
@@ -198,10 +230,16 @@ public actor HealthSyncEngine {
             // starved on every pass.
             let result: SyncOutcome
             do {
+                if historyOnly, let state = try await delivery.state(for: destination.id),
+                   state.state == DeliveryState.needsAttention.rawValue
+                    || state.nextAttemptAt.map({ $0 > now }) == true {
+                    continue
+                }
                 result = try await sync(
                     destination: destination,
                     expectedRevision: snapshot.revision,
                     dirtyTypes: dirtyTypes,
+                    historyOnly: historyOnly,
                     now: now
                 )
             } catch {
@@ -223,6 +261,7 @@ public actor HealthSyncEngine {
             // can ever see.
             primedRecords += result.primedRecords
             primingRemains = primingRemains || result.primingRemains
+            shouldContinueHistory = shouldContinueHistory || result.shouldContinueHistory
             typesDrained = max(typesDrained, result.typesDrained)
             interrupted = interrupted || result.wasInterrupted
             waitingForUnlock = waitingForUnlock || result.waitingForUnlock
@@ -245,7 +284,8 @@ public actor HealthSyncEngine {
             wasInterrupted: interrupted,
             waitingForUnlock: waitingForUnlock,
             primedRecords: primedRecords,
-            primingRemains: primingRemains
+            primingRemains: primingRemains,
+            shouldContinueHistory: shouldContinueHistory
         )
     }
 
@@ -265,19 +305,19 @@ public actor HealthSyncEngine {
         destination: Destination,
         expectedRevision: Int64,
         dirtyTypes: Set<HealthTypeKey>,
+        historyOnly: Bool,
         now: Date
     ) async throws -> SyncOutcome {
         let scope = AnchorScope.destination(destination.id)
-        let candidates = Self.rotated(
-            allTypes
-                .filter { destination.includes($0) }
-                .filter {
-                    destination.format != .metrics
-                        || DeliveryPayloadBuilder.supportsMetrics(type: $0)
-                }
-                .filter { dirtyTypes.isEmpty || dirtyTypes.contains($0) },
-            at: now
-        )
+        var eligible = Self.syncableTypes(for: destination, among: allTypes)
+            .filter { dirtyTypes.isEmpty || dirtyTypes.contains($0) }
+        if historyOnly {
+            let streams = try await store.streamRecords(scope: scope)
+            let complete = Set(streams.filter { $0.anchorClosedAt != nil }.map(\.type))
+            eligible.removeAll { complete.contains($0) }
+            guard !eligible.isEmpty else { return .idle }
+        }
+        let candidates = Self.rotated(eligible, at: now)
 
         var records: [HealthChange] = []
         var recordBytes = 0
@@ -292,7 +332,8 @@ public actor HealthSyncEngine {
         let prime = try await primeRound(
             destination: destination,
             scope: scope,
-            now: now
+            now: now,
+            historyTypes: historyOnly ? Set(eligible) : nil
         )
         records.append(contentsOf: prime.changes)
         recordBytes += prime.bytes
@@ -376,6 +417,9 @@ public actor HealthSyncEngine {
         let committable = states.filter { _, state in
             state.anchor != state.base || state.collected > 0 || state.isExhausted
         }
+        let shouldContinueHistory = historyOnly
+            && (!committable.isEmpty || !prime.commits.isEmpty)
+            && committable.values.filter(\.isExhausted).count < candidates.count
 
         // Built from what this pass is about to commit rather than from the
         // store, so a completion travels in the same batch as the records that
@@ -459,7 +503,8 @@ public actor HealthSyncEngine {
                 wasInterrupted: interrupted,
                 waitingForUnlock: waitingForUnlock,
                 primedRecords: 0,
-                primingRemains: prime.remains
+                primingRemains: prime.remains,
+                shouldContinueHistory: shouldContinueHistory
             )
         }
 
@@ -527,7 +572,8 @@ public actor HealthSyncEngine {
             wasInterrupted: interrupted,
             waitingForUnlock: waitingForUnlock,
             primedRecords: primedDelivered,
-            primingRemains: prime.remains
+            primingRemains: prime.remains,
+            shouldContinueHistory: shouldContinueHistory
         )
     }
 

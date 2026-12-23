@@ -721,6 +721,31 @@ final class DeliveryTests: XCTestCase {
 
     // MARK: - Scheduling
 
+    func testAutomaticDeliveryWaitsForBothCadenceAndRetry() async throws {
+        let store = try makeStore()
+        let engine = DeliveryEngine(store: store, channels: [:])
+        let destination = folderDestination()
+        try await engine.save(destination)
+        let lastSuccess = Date(timeIntervalSince1970: 1_000)
+        let cadenceDate = lastSuccess.addingTimeInterval(destination.cadence.minimumInterval)
+
+        for retryAt in [cadenceDate.addingTimeInterval(-30), cadenceDate.addingTimeInterval(30)] {
+            try await store.saveDeliveryState(
+                DeliveryStateRecord(
+                    destinationID: destination.id,
+                    state: DeliveryState.retrying.rawValue,
+                    lastSuccessAt: lastSuccess,
+                    nextAttemptAt: retryAt
+                )
+            )
+            let earliest = max(cadenceDate, retryAt)
+            let early = try await engine.dueDestinations(now: earliest.addingTimeInterval(-1))
+            let due = try await engine.dueDestinations(now: earliest)
+            XCTAssertTrue(early.isEmpty)
+            XCTAssertEqual(due.map(\.id), [destination.id])
+        }
+    }
+
     func testAManualDestinationIsNeverDueOnItsOwn() async throws {
         let store = try makeStore()
         let engine = DeliveryEngine(store: store, channels: [:])

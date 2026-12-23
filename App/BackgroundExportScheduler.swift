@@ -62,6 +62,15 @@ enum BackgroundExportScheduler {
         submit(request)
     }
 
+    static func pendingRefreshDate() async -> Date? {
+        await withCheckedContinuation { continuation in
+            BGTaskScheduler.shared.getPendingTaskRequests { requests in
+                let refresh = requests.first { $0.identifier == refreshIdentifier }
+                continuation.resume(returning: refresh?.earliestBeginDate)
+            }
+        }
+    }
+
     /// Asks iOS to finish a paused export when the phone is charging.
     static func scheduleProcessing() {
         let request = BGProcessingTaskRequest(identifier: processingIdentifier)

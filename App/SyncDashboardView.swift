@@ -132,6 +132,9 @@ struct SyncDashboardView: View {
         .refreshable {
             await model.load()
         }
+        .onDisappear {
+            model.pauseHistoryImport()
+        }
     }
 
     /// What sync is doing right now, said once and prominently.
@@ -156,8 +159,24 @@ struct SyncDashboardView: View {
             if let error = model.lastError {
                 HozzNote(error, icon: .alertTriangle, tone: .warning)
             }
+
+            if model.summaries.contains(where: \.canSyncAutomatically) {
+                TimelineView(.everyMinute) { context in
+                    HozzNote(backgroundCheck(at: context.date), icon: .clock)
+                }
+            }
         }
         .hozzCard()
+    }
+
+    private func backgroundCheck(at now: Date) -> String {
+        guard let date = model.pendingRefreshDate else {
+            return "No background check queued."
+        }
+        if date <= now {
+            return "Background check queued. Waiting for the system."
+        }
+        return "Background check requested for \(date.formatted(date: .abbreviated, time: .shortened)) or later."
     }
 
     /// Leads with how many types are *complete*, and carries how many have
@@ -181,25 +200,48 @@ struct SyncDashboardView: View {
                     Text(backfillDetail(backfill))
                         .hozzCaption()
                         .fixedSize(horizontal: false, vertical: true)
+                    Text("Total Health record count unavailable.")
+                        .hozzCaption()
+                        .fixedSize(horizontal: false, vertical: true)
+                    if backfill.isUnderway || model.isImportingHistory {
+                        historyImportControls
+                    }
                 }
                 .hozzCard()
             }
         }
     }
 
+    @ViewBuilder
+    private var historyImportControls: some View {
+        if model.isImportingHistory {
+            Button {
+                model.pauseHistoryImport()
+            } label: {
+                Label("Pause history import", systemImage: "pause.fill")
+            }
+            .buttonStyle(.hozzQuiet)
+            Text("Keep Automatic open. Hozz keeps the screen awake during import.")
+                .hozzCaption()
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            Button {
+                Task { await model.importHistory() }
+            } label: {
+                Label("Import history continuously", systemImage: "play.fill")
+            }
+            .buttonStyle(.hozzQuiet)
+            .disabled(model.isSyncing)
+        }
+    }
+
     private func backfillDetail(
         _ backfill: SyncViewModel.BackfillProgress
     ) -> String {
-        var text = ""
+        let records = backfill.recordsRead.formatted()
+        var text = "\(records) records read in history scans."
         if backfill.isUnderway {
-            // No percentage and no estimate: Health will not say how much a
-            // type holds without reading all of it, so both would be invented,
-            // and an invented estimate is a promise that gets broken.
-            text = "\(backfill.typesStarted) of \(backfill.typesSelected) started · "
-                + "\(backfill.recordsDelivered.formatted()) records sent. "
-                + "Each run advances every type."
-        } else {
-            text = "\(backfill.recordsDelivered.formatted()) records sent."
+            text = "\(backfill.typesStarted) of \(backfill.typesSelected) started. " + text
         }
         if backfill.typesEmpty > 0 {
             // An empty type is a complete export of nothing, not a problem.
@@ -231,11 +273,11 @@ struct SyncDashboardView: View {
         HozzSection("Background sync") {
             HozzNoteCard {
                 HozzNote(
-                    "Health can only be read while iPhone is unlocked.",
+                    "Health can only be read while this device is unlocked.",
                     icon: .lock
                 )
                 HozzNote(
-                    "iOS decides when Hozz runs; allow a few hours.",
+                    "The system decides when background sync runs.",
                     icon: .clock
                 )
                 HozzNote(
@@ -272,16 +314,18 @@ private struct DestinationRow: View {
     let summary: SyncViewModel.DestinationSummary
 
     var body: some View {
-        HozzRow(
-            summary.destination.name,
-            detail: detail,
-            icon: icon,
-            tone: tone
-        ) {
-            if !summary.destination.isEnabled {
-                Text("Off").hozzCaption()
+        TimelineView(.everyMinute) { context in
+            HozzRow(
+                summary.destination.name,
+                detail: detail(at: context.date),
+                icon: icon,
+                tone: tone
+            ) {
+                if !summary.destination.isEnabled {
+                    Text("Off").hozzCaption()
+                }
+                HozzChevron()
             }
-            HozzChevron()
         }
     }
 
@@ -305,17 +349,38 @@ private struct DestinationRow: View {
         }
     }
 
-    private var detail: String {
-        if let detail = summary.detail, !summary.state.isHealthy {
-            return detail
-        }
+    private func detail(at now: Date) -> String {
+        let records = summary.deliveredRecords.formatted()
+        var lines = ["\(records) records sent in total"]
         if let success = summary.lastSuccessAt {
-            let records = summary.deliveredRecords.formatted()
-            return "\(records) records · \(SyncViewModel.relative(success))"
+            lines[0] += " · \(SyncViewModel.relative(success))"
         }
-        if !summary.destination.isConfigured {
-            return "Setup not finished"
+        if let detail = summary.detail, !summary.state.isHealthy {
+            lines.append(detail)
+        } else if !summary.destination.isConfigured {
+            lines.append("Setup not finished")
         }
-        return "Waiting for the first sync"
+        if let schedule = schedule(at: now) {
+            lines.append(schedule)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func schedule(at now: Date) -> String? {
+        guard summary.canSyncAutomatically else {
+            if summary.destination.isEnabled && summary.destination.isConfigured
+                && summary.destination.isUsable && summary.destination.cadence == .manual {
+                return "Manual sync only"
+            }
+            return nil
+        }
+        if let earliest = summary.automaticSyncNotBefore, earliest > now {
+            let date = earliest.formatted(date: .abbreviated, time: .shortened)
+            return "Next automatic sync possible from \(date)"
+        }
+        if summary.state == .waitingForUnlock {
+            return "Waiting for the device to unlock"
+        }
+        return "Ready for the next automatic sync"
     }
 }

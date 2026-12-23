@@ -432,14 +432,10 @@ public actor DeliveryEngine {
                 continue
             }
 
-            // A destination that failed transiently is held off until its
-            // backoff expires, so one unreachable endpoint cannot spin the
-            // whole pipeline.
-            if let nextAttempt = state?.nextAttemptAt, nextAttempt > now {
-                continue
-            }
-            if let lastSuccess = state?.lastSuccessAt,
-               now.timeIntervalSince(lastSuccess) < destination.cadence.minimumInterval {
+            if let earliest = destination.cadence.automaticDeliveryNotBefore(
+                lastSuccess: state?.lastSuccessAt,
+                retryAt: state?.nextAttemptAt
+            ), earliest > now {
                 continue
             }
             due.append(snapshot)

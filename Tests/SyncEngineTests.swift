@@ -288,6 +288,65 @@ final class SyncEngineTests: XCTestCase {
 
     // MARK: - The invariant
 
+    func testHistoryBatchesContinueImmediatelyAndStopAtTheEnd() async throws {
+        let store = try makeStore()
+        let channel = RecordingChannel()
+        let delivery = DeliveryEngine(store: store, channels: [.folder: channel])
+        let destination = Destination(
+            name: "History",
+            kind: .folder,
+            cadence: .daily,
+            folderBookmark: Data([1])
+        )
+        try await delivery.save(destination)
+        let limit = HealthSyncEngine.batchRecordLimit
+        let source = ScriptedHealthDataSource(
+            streams: [steps: (0...limit).map { sample("s\($0)", type: steps) }]
+        )
+        let engine = makeEngine(store: store, source: source, delivery: delivery, types: [steps])
+        let now = Date(timeIntervalSince1970: 1_000)
+
+        let first = try await engine.syncHistoryBatch(now: now)
+        let second = try await engine.syncHistoryBatch(now: now)
+        XCTAssertEqual(first.deliveredRecords, limit)
+        XCTAssertTrue(first.shouldContinueHistory)
+        XCTAssertEqual(second.deliveredRecords, 1)
+        XCTAssertFalse(second.shouldContinueHistory)
+
+        try await source.append(sample("later", type: steps), to: steps)
+        let history = try await engine.syncHistoryBatch(now: now)
+        XCTAssertEqual(history.deliveredRecords, 0)
+        XCTAssertFalse(history.shouldContinueHistory)
+        let incremental = try await engine.sync(ignoringCadence: true, now: now)
+        XCTAssertEqual(incremental.deliveredRecords, 1)
+    }
+
+    func testHistoryImportStopsOnFailureAndRespectsRetryTime() async throws {
+        let store = try makeStore()
+        let channel = RecordingChannel()
+        let delivery = DeliveryEngine(store: store, channels: [.folder: channel])
+        let destination = Destination(name: "History", kind: .folder, folderBookmark: Data([1]))
+        try await delivery.save(destination)
+        await channel.fail(destination.id)
+        let source = ScriptedHealthDataSource(streams: [steps: [sample("s1", type: steps)]])
+        let engine = makeEngine(store: store, source: source, delivery: delivery, types: [steps])
+        let now = Date(timeIntervalSince1970: 1_000)
+
+        let failed = try await engine.syncHistoryBatch(now: now)
+        XCTAssertEqual(failed.deliveredRecords, 0)
+        XCTAssertFalse(failed.shouldContinueHistory)
+        await channel.recover(destination.id)
+        let state = try await delivery.state(for: destination.id)
+        let retry = try XCTUnwrap(state?.nextAttemptAt)
+
+        let early = try await engine.syncHistoryBatch(now: now)
+        XCTAssertEqual(early.deliveredRecords, 0)
+        XCTAssertFalse(early.shouldContinueHistory)
+        let recovered = try await engine.syncHistoryBatch(now: retry)
+        XCTAssertEqual(recovered.deliveredRecords, 1)
+        XCTAssertFalse(recovered.shouldContinueHistory)
+    }
+
     /// Destinations are scheduled independently. A cursor shared between them
     /// would be advanced by whichever ran first, and the slower one would never
     /// see that data again.

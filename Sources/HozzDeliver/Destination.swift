@@ -77,6 +77,16 @@ public enum SyncCadence: String, Codable, CaseIterable, Sendable {
             .infinity
         }
     }
+
+    /// The later of the cadence deadline and the retry deadline for an automatic delivery.
+    public func automaticDeliveryNotBefore(lastSuccess: Date?, retryAt: Date?) -> Date? {
+        guard self != .manual else { return nil }
+        let cadenceDate = lastSuccess?.addingTimeInterval(minimumInterval)
+        if let cadenceDate, let retryAt {
+            return max(cadenceDate, retryAt)
+        }
+        return cadenceDate ?? retryAt
+    }
 }
 
 /// The shape of the payload a destination receives.

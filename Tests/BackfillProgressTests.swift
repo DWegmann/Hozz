@@ -118,7 +118,7 @@ final class BackfillProgressTests: XCTestCase {
             3,
             "Every type should be seen in the first pass, not just the first one."
         )
-        XCTAssertEqual(after.recordsDelivered, 5_000, "One pass is bounded at 5,000.")
+        XCTAssertEqual(after.recordsRead, 5_000, "One pass is bounded at 5,000.")
 
         // The point of the test still stands: being seen is not being
         // finished, and the big type must not claim to be caught up.
@@ -190,8 +190,8 @@ final class BackfillProgressTests: XCTestCase {
         )
         XCTAssertEqual(second.typesStarted, 3)
         XCTAssertGreaterThan(
-            second.recordsDelivered,
-            first.recordsDelivered,
+            second.recordsRead,
+            first.recordsRead,
             "Progress now shows in the record count rather than in types waiting their turn."
         )
 
@@ -293,7 +293,7 @@ final class BackfillProgressTests: XCTestCase {
             "One destination still owed the rest means the type is not done."
         )
         XCTAssertEqual(progress.typesStarted, 1)
-        XCTAssertEqual(progress.recordsDelivered, 14)
+        XCTAssertEqual(progress.recordsRead, 14)
     }
 
     /// A type Health answered for with nothing is a complete export of
@@ -329,7 +329,7 @@ final class BackfillProgressTests: XCTestCase {
             destination: destination,
             everything: [heart, steps]
         )
-        XCTAssertEqual(after.recordsDelivered, 3)
+        XCTAssertEqual(after.recordsRead, 3)
         XCTAssertEqual(
             after.typesComplete,
             2,
@@ -383,7 +383,7 @@ final class BackfillProgressTests: XCTestCase {
         )
         XCTAssertLessThanOrEqual(narrowed.typesStarted, 1)
         XCTAssertEqual(
-            narrowed.recordsDelivered,
+            narrowed.recordsRead,
             3,
             "Only the selected type's records are counted."
         )

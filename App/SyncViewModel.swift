@@ -25,14 +25,28 @@ final class SyncViewModel {
         let detail: String?
 
         var id: UUID { destination.id }
+
+        var canSyncAutomatically: Bool {
+            destination.isEnabled && destination.isConfigured && destination.isUsable
+                && destination.cadence != .manual && state != .needsAttention
+        }
+
+        var automaticSyncNotBefore: Date? {
+            destination.cadence.automaticDeliveryNotBefore(
+                lastSuccess: lastSuccessAt,
+                retryAt: nextAttemptAt
+            )
+        }
     }
 
     private(set) var summaries: [DestinationSummary] = []
     private(set) var isSyncing = false
+    private(set) var isImportingHistory = false
     private(set) var lastError: String?
     private(set) var lastSyncSummary: String?
     private(set) var isObserving = false
     private(set) var backfill: BackfillProgress?
+    private(set) var pendingRefreshDate: Date?
 
     /// How far the first sweep through someone's history has got.
     ///
@@ -66,7 +80,7 @@ final class SyncViewModel {
         let typesStarted: Int
         /// Types this phone is set up to send.
         let typesSelected: Int
-        let recordsDelivered: Int
+        let recordsRead: Int
         /// Types Health answered for but had nothing in. Not a failure: an
         /// empty type is a complete export of nothing.
         let typesEmpty: Int
@@ -78,6 +92,7 @@ final class SyncViewModel {
     }
 
     @ObservationIgnored private var services: HozzServices?
+    @ObservationIgnored private let historyActivity = ExportActivityGuard()
 
     var hasDestinations: Bool { !summaries.isEmpty }
 
@@ -85,6 +100,9 @@ final class SyncViewModel {
     var overallStatus: String {
         guard hasDestinations else {
             return "No destination. Nothing leaves this iPhone."
+        }
+        if isImportingHistory {
+            return "Importing history…"
         }
         if isSyncing {
             return "Syncing now…"
@@ -114,6 +132,7 @@ final class SyncViewModel {
     }
 
     func load() async {
+        pendingRefreshDate = await BackgroundExportScheduler.pendingRefreshDate()
         do {
             let services = try await resolveServices()
             let destinations = try await services.delivery.destinations()
@@ -166,7 +185,8 @@ final class SyncViewModel {
         destinations: [Destination]
     ) async throws -> BackfillProgress? {
         var gathered: [(destination: Destination, streams: [StreamRecord])] = []
-        for destination in destinations {
+        for destination in destinations
+        where destination.isEnabled && destination.isConfigured && destination.isUsable {
             gathered.append(
                 (
                     destination,
@@ -196,17 +216,7 @@ final class SyncViewModel {
         // be wrong — most of it is never read — and counting nothing at all,
         // which is what this used to do, hid the display from everyone who had
         // not narrowed their selection.
-        let selected = gathered.reduce(into: Set<HealthTypeKey>()) {
-            $0.formUnion(
-                $1.destination.includedTypes.isEmpty
-                    ? everything
-                    : $1.destination.includedTypes
-            )
-        }
-        guard !selected.isEmpty else {
-            return nil
-        }
-
+        let availableTypes = Array(everything)
         var started: Set<HealthTypeKey> = []
         var incomplete: Set<HealthTypeKey> = []
         var closed: Set<HealthTypeKey> = []
@@ -221,7 +231,7 @@ final class SyncViewModel {
                 uniquingKeysWith: { first, _ in first }
             )
 
-            for type in selected where destination.includes(type) {
+            for type in HealthSyncEngine.syncableTypes(for: destination, among: availableTypes) {
                 wanted.insert(type)
                 guard let stream = byType[type] else {
                     // This destination has never reached the type, so it
@@ -247,6 +257,8 @@ final class SyncViewModel {
             }
         }
 
+        guard !wanted.isEmpty else { return nil }
+
         // Complete means every destination that wants it reached the end. One
         // destination still owed data is data still owed.
         let complete = closed.subtracting(incomplete)
@@ -256,7 +268,7 @@ final class SyncViewModel {
             typesComplete: complete.count,
             typesStarted: started.count,
             typesSelected: wanted.count,
-            recordsDelivered: records,
+            recordsRead: records,
             typesEmpty: complete.subtracting(withRecords).count,
             typesFailed: failed.count
         )
@@ -307,6 +319,55 @@ final class SyncViewModel {
             lastError = error.localizedDescription
         }
         await load()
+    }
+
+    func importHistory() async {
+        guard !isSyncing, backfill?.isUnderway == true else { return }
+        isSyncing = true
+        isImportingHistory = true
+        lastSyncSummary = nil
+        lastError = nil
+        defer {
+            pauseHistoryImport()
+            isSyncing = false
+        }
+
+        do {
+            let services = try await resolveServices()
+            try await services.exporter.requestAuthorization()
+            if isImportingHistory && !Task.isCancelled {
+                historyActivity.keepScreenAwake()
+            }
+
+            var outcome = SyncOutcome.idle
+            while isImportingHistory && !Task.isCancelled {
+                outcome = try await services.sync.importHistoryBatch()
+                if outcome.deliveredRecords > 0 {
+                    lastSyncSummary = Self.describe(outcome)
+                }
+                await load()
+                guard lastError == nil else { return }
+                if outcome.waitingForUnlock || !outcome.shouldContinueHistory { break }
+            }
+
+            if outcome.waitingForUnlock {
+                lastSyncSummary = "Unlock this device to continue the history import."
+            } else if backfill?.isUnderway == false {
+                lastSyncSummary = "History import finished."
+            } else if isImportingHistory {
+                lastSyncSummary = "History import paused because no further progress was possible."
+            } else {
+                lastSyncSummary = "History import paused."
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// Lets the current batch finish before pausing so its cursors can be saved.
+    func pauseHistoryImport() {
+        isImportingHistory = false
+        historyActivity.end()
     }
 
     /// Reads the last few months again, then syncs.
@@ -378,9 +439,17 @@ final class SyncViewModel {
         if let services {
             return services
         }
-        let services = try HozzServices()
+        let services = try HozzServices { [weak self] outcome in
+            await self?.observedSyncFinished(outcome)
+        }
         self.services = services
         return services
+    }
+
+    private func observedSyncFinished(_ outcome: SyncOutcome) async {
+        guard !isSyncing else { return }
+        lastSyncSummary = Self.describe(outcome)
+        await load()
     }
 
     static func describe(_ outcome: SyncOutcome) -> String {

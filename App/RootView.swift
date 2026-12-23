@@ -111,6 +111,9 @@ struct RootView: View {
             if phase == .active {
                 Task { await syncModel.load() }
             }
+            if phase == .background {
+                syncModel.pauseHistoryImport()
+            }
         }
     }
 

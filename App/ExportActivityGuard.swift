@@ -11,6 +11,8 @@ import UIKit
 ///   expiration handler checkpoints rather than abandoning the work.
 @MainActor
 final class ExportActivityGuard {
+    private static var idleTimerHolders = 0
+    private static var previousIdleTimerDisabled = false
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var isHoldingIdleTimer = false
 
@@ -25,8 +27,7 @@ final class ExportActivityGuard {
             return
         }
 
-        UIApplication.shared.isIdleTimerDisabled = true
-        isHoldingIdleTimer = true
+        keepScreenAwake()
 
         backgroundTask = UIApplication.shared.beginBackgroundTask(
             withName: "com.thatcube.Hozz.export"
@@ -36,10 +37,27 @@ final class ExportActivityGuard {
         }
     }
 
+    func keepScreenAwake() {
+        guard !isHoldingIdleTimer else { return }
+        if Self.idleTimerHolders == 0 {
+            Self.previousIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+            UIApplication.shared.isIdleTimerDisabled = true
+        }
+        Self.idleTimerHolders += 1
+        isHoldingIdleTimer = true
+    }
+
+    private static func releaseIdleTimer() {
+        idleTimerHolders -= 1
+        if idleTimerHolders == 0 {
+            UIApplication.shared.isIdleTimerDisabled = previousIdleTimerDisabled
+        }
+    }
+
     func end() {
         if isHoldingIdleTimer {
-            UIApplication.shared.isIdleTimerDisabled = false
             isHoldingIdleTimer = false
+            Self.releaseIdleTimer()
         }
         guard backgroundTask != .invalid else {
             return
@@ -60,7 +78,7 @@ final class ExportActivityGuard {
         }
         if isHoldingIdleTimer {
             Task { @MainActor in
-                UIApplication.shared.isIdleTimerDisabled = false
+                Self.releaseIdleTimer()
             }
         }
     }

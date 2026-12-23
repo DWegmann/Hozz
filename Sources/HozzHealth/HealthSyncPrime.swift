@@ -65,19 +65,15 @@ extension HealthSyncEngine {
     func primeRound(
         destination: Destination,
         scope: AnchorScope,
-        now: Date
+        now: Date,
+        historyTypes: Set<HealthTypeKey>? = nil
     ) async throws -> PrimeRound {
         var round = PrimeRound()
         guard let datedSource = self.datedSource else {
             return round
         }
 
-        let eligible = allTypes
-            .filter { destination.includes($0) }
-            .filter {
-                destination.format != .metrics
-                    || DeliveryPayloadBuilder.supportsMetrics(type: $0)
-            }
+        let eligible = Self.syncableTypes(for: destination, among: allTypes)
             .filter(Self.canPrime)
         guard !eligible.isEmpty else {
             return round
@@ -89,7 +85,7 @@ extension HealthSyncEngine {
         // comparable; windows fixed whenever a type happened to come up would
         // drift apart by however long the prime took.
         let window = PrimePlan.window(endingAt: now, span: primeSpan)
-        for type in eligible {
+        for type in eligible where historyTypes?.contains(type) ?? true {
             _ = try await store.beginPrime(
                 scope: scope,
                 type: type,
@@ -113,6 +109,7 @@ extension HealthSyncEngine {
         }
 
         let pending = known
+            .filter { historyTypes?.contains($0.type) ?? true }
             // A stalled type is skipped whole. Its density is what stopped the
             // backfill, and the same density is waiting at the leading edge.
             .filter { $0.state != .stalled }

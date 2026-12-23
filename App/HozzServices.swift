@@ -31,7 +31,7 @@ final class HozzServices: @unchecked Sendable {
 
     private let healthStore = HKHealthStore()
 
-    init() throws {
+    init(onObservedSync: (@Sendable (SyncOutcome) async -> Void)? = nil) throws {
         let store = try HozzStore.makeDefault()
         let types = HealthKitTypeRegistry.exportableTypes()
         let source = HealthKitHealthDataSource(
@@ -70,7 +70,9 @@ final class HozzServices: @unchecked Sendable {
             // destination woken for one type would not look due again for an
             // hour, delaying every type that did not happen to fire. Checking
             // all types is cheap when there is nothing new to read.
-            _ = try? await sync.sync()
+            if let outcome = try? await sync.sync(), outcome != .idle {
+                await onObservedSync?(outcome)
+            }
         }
     }
 
@@ -112,6 +114,10 @@ struct SyncCoordinator: Sendable {
     @discardableResult
     func sync(force: Bool = false) async throws -> SyncOutcome {
         try await engine.sync(ignoringCadence: force)
+    }
+
+    func importHistoryBatch() async throws -> SyncOutcome {
+        try await engine.syncHistoryBatch()
     }
 
     /// Walks the recent months again for every destination.
